@@ -62,7 +62,13 @@ jobs:
           done
           adb shell getprop sys.boot_completed | grep -q 1
           adb shell input keyevent 82
-          bash gradlew connectedDebugAndroidTest
+          adb install -t app/build/outputs/apk/debug/app-debug.apk
+          adb install -t app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+          adb shell am instrument -w ir.mehran.pakyar.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/tests"
+          if ! grep -Eq '^OK [(][1-9][0-9]* tests[)]' "$RUNNER_TEMP/tests"; then
+            adb logcat -b crash -d | tail -80
+            exit 1
+          fi
       - name: Sign on main
         if: github.ref == 'refs/heads/main' && (inputs.production || github.event_name == 'push')
         env:
