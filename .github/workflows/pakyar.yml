@@ -16,7 +16,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   verify:
-    if: github.ref != 'refs/heads/main' || github.event_name == 'workflow_dispatch' || startsWith(github.event.head_commit.message, 'Release PakYar 1.0.1 (3) via PR #1')
+    if: github.ref != 'refs/heads/main' || github.event_name == 'workflow_dispatch' || startsWith(github.event.head_commit.message, 'Release PakYar 1.0.1 (3) via PR 1')
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
