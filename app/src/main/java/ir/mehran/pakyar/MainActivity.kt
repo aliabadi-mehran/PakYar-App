@@ -111,12 +111,29 @@ class MainActivity : ComponentActivity() {
             var freed = 0L
             try {
                 withContext(Dispatchers.IO) {
-                    for (batch in plan.resolveBatches(files, batchSize = 64)) {
+                    val pending = mutableListOf<Pair<CleanFile, Long>>()
+                    suspend fun flushPending(): Boolean {
+                        if (pending.isEmpty()) return true
+                        val valid = pending.filter { (file, size) ->
+                            repo.exists(file) == true && repo.currentSize(file) == size
+                        }
+                        pending.clear()
+                        if (valid.isEmpty()) return true
+                        val sender = try {
+                            MediaStore.createDeleteRequest(contentResolver,
+                                valid.map { Uri.parse(it.first.uri) }).intentSender
+                        } catch (_: Exception) { return false }
+                        if (!withContext(Dispatchers.Main) { approval(sender) }) return false
+                        for ((file, size) in valid) {
+                            if (repo.exists(file) == false) { removed += file.key; freed += size }
+                        }
+                        return true
+                    }
+                    deletionLoop@ for (batch in plan.resolveBatches(files, batchSize = 64)) {
                         for (file in batch) {
                             ensureActive()
                             try {
                                 val size = repo.currentSize(file)
-                                // Changed since confirmation: leave it untouched.
                                 if (size != null && size != file.bytes) continue
                                 if (repo.exists(file) != true) continue
                                 var accepted = false
@@ -126,22 +143,23 @@ class MainActivity : ComponentActivity() {
                                     try { accepted = contentResolver.delete(Uri.parse(file.uri), null, null) > 0 }
                                     catch (e: SecurityException) {
                                         if (Build.VERSION.SDK_INT >= 30) {
-                                            // Never send thousands of URIs through Binder.
-                                            val sender = MediaStore.createDeleteRequest(contentResolver, listOf(Uri.parse(file.uri))).intentSender
-                                            accepted = withContext(Dispatchers.Main) { approval(sender) } && repo.exists(file) == false
+                                            if (size == null) continue
+                                            pending += file to size
+                                            // Bound the request below the platform's 2,000 URI limit.
+                                            if (pending.size >= 1000 && !flushPending()) break@deletionLoop
                                         } else if (Build.VERSION.SDK_INT == 29 && e is RecoverableSecurityException) {
-                                            if (withContext(Dispatchers.Main) { approval(e.userAction.actionIntent.intentSender) })
-                                                accepted = contentResolver.delete(Uri.parse(file.uri), null, null) > 0
+                                            if (!withContext(Dispatchers.Main) { approval(e.userAction.actionIntent.intentSender) })
+                                                break@deletionLoop
+                                            accepted = contentResolver.delete(Uri.parse(file.uri), null, null) > 0
                                         }
                                     }
                                 }
-                                // Successful provider deletion is authoritative; SAF providers may
-                                // throw FileNotFoundException instead of returning an empty cursor.
                                 if (accepted) { removed += file.key; freed += size ?: 0L }
                             } catch (e: CancellationException) { throw e }
                             catch (_: Exception) { /* Keep this failed item; continue the batch. */ }
                         }
                     }
+                    if (Build.VERSION.SDK_INT >= 30) flushPending()
                 }
             } finally {
                 deleting = false
