@@ -1,0 +1,72 @@
+name: PakYar verification and release
+on:
+  push:
+    branches: [fix/bulk-delete-1.0.1]
+    paths: ['app/**', 'gradle/**', '*.gradle.kts', 'gradle.properties', '.github/workflows/pakyar.yml']
+  workflow_dispatch:
+    inputs:
+      production:
+        type: boolean
+        default: false
+        description: Sign a verified main build
+permissions:
+  contents: read
+concurrency:
+  group: pakyar-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: false
+      - run: sdkmanager 'platforms;android-37' 'build-tools;37.0.0'
+      - run: bash gradlew --no-configuration-cache assembleDebug testDebugUnitTest lintDebug
+      - name: Sign on main
+        if: inputs.production && github.ref == 'refs/heads/main'
+        env:
+          PAKYAR_KEYSTORE_BASE64: ${{ secrets.PAKYAR_KEYSTORE_BASE64 }}
+          PAKYAR_STORE_PASSWORD: ${{ secrets.PAKYAR_STORE_PASSWORD }}
+          PAKYAR_KEY_ALIAS: ${{ secrets.PAKYAR_KEY_ALIAS }}
+          PAKYAR_KEY_PASSWORD: ${{ secrets.PAKYAR_KEY_PASSWORD }}
+          EXPECTED: ${{ vars.PAKYAR_PRODUCTION_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED" =~ ^[[:xdigit:]]{64}$ ]]
+          umask 077
+          export PAKYAR_KEYSTORE_PATH="$RUNNER_TEMP/pakyar.jks"
+          trap 'rm -f "$PAKYAR_KEYSTORE_PATH"' EXIT
+          printf '%s' "$PAKYAR_KEYSTORE_BASE64" | base64 --decode > "$PAKYAR_KEYSTORE_PATH"
+          unset PAKYAR_KEYSTORE_BASE64
+          bash gradlew --no-daemon --no-configuration-cache --no-build-cache assembleRelease
+          rm -f "$PAKYAR_KEYSTORE_PATH"
+          unset PAKYAR_STORE_PASSWORD PAKYAR_KEY_ALIAS PAKYAR_KEY_PASSWORD
+          export PATH="$ANDROID_HOME/build-tools/37.0.0:$PATH"
+          mkdir dist
+          cp app/build/outputs/apk/release/app-release.apk dist/PakYar.apk
+          cd dist
+          apksigner verify --verbose --print-certs PakYar.apk > "$RUNNER_TEMP/cert"
+          actual=$(awk '/^Signer #[0-9]+ certificate SHA-256 digest:/ {print $NF}' "$RUNNER_TEMP/cert")
+          [[ "$actual" == "${EXPECTED,,}" ]]
+          ! grep -qi 'CN=Android Debug' "$RUNNER_TEMP/cert" || exit 1
+          aapt dump badging PakYar.apk > "$RUNNER_TEMP/info"
+          grep -F "package: name='ir.mehran.pakyar' versionCode='3' versionName='1.0.1'" "$RUNNER_TEMP/info"
+          grep -Fx "sdkVersion:'26'" "$RUNNER_TEMP/info"
+          grep -Fx "targetSdkVersion:'37'" "$RUNNER_TEMP/info"
+          aapt dump permissions PakYar.apk
+          sha256sum PakYar.apk > PakYar.apk.sha256
+      - uses: actions/upload-artifact@v4
+        if: inputs.production && github.ref == 'refs/heads/main'
+        with:
+          name: PakYar-signed
+          path: dist/
+          if-no-files-found: error

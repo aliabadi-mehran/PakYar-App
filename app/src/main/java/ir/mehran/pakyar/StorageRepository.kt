@@ -68,6 +68,20 @@ class StorageRepository(private val context: Context) {
     }
     fun deleteSaf(files: List<CleanFile>): DeleteResult = aggregateDeletion(files.map { f -> runCatching { DocumentFile.fromSingleUri(context, Uri.parse(f.uri))?.delete() == true }.getOrDefault(false) to f.bytes })
 
+    fun unchanged(file: CleanFile): Boolean = try {
+        val uri = Uri.parse(file.uri)
+        val modified = if (file.saf) android.provider.DocumentsContract.Document.COLUMN_LAST_MODIFIED
+            else MediaStore.MediaColumns.DATE_MODIFIED
+        val columns = arrayOf(OpenableColumns.SIZE, OpenableColumns.DISPLAY_NAME, modified)
+        uri.scheme == "content" && (if (file.saf) android.provider.DocumentsContract.isDocumentUri(context, uri)
+            else uri.authority == MediaStore.AUTHORITY && uri.lastPathSegment?.toLongOrNull() != null) &&
+            context.contentResolver.query(uri, columns, null, null, null)?.use {
+                it.count == 1 && it.moveToFirst() && !it.isNull(0) && !it.isNull(2) &&
+                    it.getLong(0) == file.bytes && it.getString(1) == file.name &&
+                    (if (file.saf) it.getLong(2) else it.getLong(2) * 1000L) == file.modified
+            } == true
+    } catch (_: Exception) { false }
+
     // null means inaccessible/unknown, never proof of deletion.
     fun exists(file: CleanFile): Boolean? = try {
         context.contentResolver.query(Uri.parse(file.uri), arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
