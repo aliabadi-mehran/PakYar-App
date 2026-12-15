@@ -28,6 +28,7 @@ class DeletionDeviceTest {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, "pakyar-test-${System.nanoTime()}.jpg")
                 put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
             }))
+        var deleted = false
         try {
             val image = Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888)
             requireNotNull(resolver.openOutputStream(uri)).use {
@@ -54,10 +55,11 @@ class DeletionDeviceTest {
                 assertEquals(true, repo.exists(file))
             }
             assertEquals(1, resolver.delete(uri, null, null))
+            deleted = true
             assertEquals(false, repo.exists(file))
             assertFalse(repo.unchanged(file))
         } finally {
-            resolver.delete(uri, null, null)
+            if (!deleted) runCatching { resolver.delete(uri, null, null) }
         }
     }
 }
