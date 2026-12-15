@@ -29,6 +29,9 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           cache-read-only: false
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: ""
       - run: sdkmanager 'platforms;android-37' 'build-tools;37.0.0'
       - run: bash gradlew --no-configuration-cache assembleDebug testDebugUnitTest lintDebug
       - name: Sign on main
