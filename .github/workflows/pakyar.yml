@@ -34,6 +34,23 @@ jobs:
           packages: ""
       - run: sdkmanager 'platforms;android-37.0' 'build-tools;37.0.0'
       - run: bash gradlew --no-configuration-cache assembleDebug testDebugUnitTest lintDebug
+      - name: Exercise storage and activity recreation on Android 11
+        if: github.event_name == 'push'
+        timeout-minutes: 12
+        run: |
+          set -euo pipefail
+          bash gradlew assembleDebugAndroidTest
+          test -e /dev/kvm
+          sudo chown "$USER" /dev/kvm
+          sdkmanager 'platform-tools' emulator 'system-images;android-30;google_apis;x86_64'
+          export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+          echo no | avdmanager create avd -n pakyar -k 'system-images;android-30;google_apis;x86_64'
+          emulator -avd pakyar -no-window -no-snapshot -no-audio -gpu swiftshader_indirect -no-boot-anim > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" || true' EXIT
+          timeout 300 bash -c 'until adb shell getprop sys.boot_completed 2>/dev/null | grep -q 1; do sleep 3; done'
+          adb shell input keyevent 82
+          bash gradlew connectedDebugAndroidTest
       - name: Sign on main
         if: inputs.production && github.ref == 'refs/heads/main'
         env:
@@ -41,7 +58,7 @@ jobs:
           PAKYAR_STORE_PASSWORD: ${{ secrets.PAKYAR_STORE_PASSWORD }}
           PAKYAR_KEY_ALIAS: ${{ secrets.PAKYAR_KEY_ALIAS }}
           PAKYAR_KEY_PASSWORD: ${{ secrets.PAKYAR_KEY_PASSWORD }}
-          EXPECTED: ${{ vars.PAKYAR_PRODUCTION_CERT_SHA256 }}
+          EXPECTED: "0bef0fe3bb2e32d4aaa716d928f53035be836515bd7a4326db0bfdca997d68e1"
         run: |
           set -euo pipefail
           [[ "$EXPECTED" =~ ^[[:xdigit:]]{64}$ ]]
@@ -58,14 +75,15 @@ jobs:
           cp app/build/outputs/apk/release/app-release.apk dist/PakYar.apk
           cd dist
           apksigner verify --verbose --print-certs PakYar.apk > "$RUNNER_TEMP/cert"
-          actual=$(awk '/^Signer #[0-9]+ certificate SHA-256 digest:/ {print $NF}' "$RUNNER_TEMP/cert")
+          grep -Fx 'Number of signers: 1' "$RUNNER_TEMP/cert"
+          actual=$(awk '/^(V[0-9.]+ Signer:|Signer #[0-9]+) certificate SHA-256 digest:/ {print $NF}' "$RUNNER_TEMP/cert" | sort -u)
           [[ "$actual" == "${EXPECTED,,}" ]]
           ! grep -qi 'CN=Android Debug' "$RUNNER_TEMP/cert" || exit 1
           aapt dump badging PakYar.apk > "$RUNNER_TEMP/info"
           grep -F "package: name='ir.mehran.pakyar' versionCode='3' versionName='1.0.1'" "$RUNNER_TEMP/info"
           grep -Fx "sdkVersion:'26'" "$RUNNER_TEMP/info"
           grep -Fx "targetSdkVersion:'37'" "$RUNNER_TEMP/info"
-          aapt dump permissions PakYar.apk
+          aapt dump permissions PakYar.apk | LC_ALL=C sort | diff -u ../gradle/production-permissions.txt -
           sha256sum PakYar.apk > PakYar.apk.sha256
       - uses: actions/upload-artifact@v4
         if: inputs.production && github.ref == 'refs/heads/main'
