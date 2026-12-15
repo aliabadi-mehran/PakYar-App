@@ -1,7 +1,7 @@
 name: PakYar verification and release
 on:
   push:
-    branches: [fix/bulk-delete-1.0.1]
+    branches: [fix/bulk-delete-1.0.1, main]
     paths: ['app/**', 'gradle/**', '*.gradle.kts', 'gradle.properties', '.github/workflows/pakyar.yml']
   workflow_dispatch:
     inputs:
@@ -16,6 +16,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   verify:
+    if: github.ref != 'refs/heads/main' || github.event_name == 'workflow_dispatch' || startsWith(github.event.head_commit.message, 'Release PakYar 1.0.1 (3) via PR #1')
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -35,24 +36,35 @@ jobs:
       - run: sdkmanager 'platforms;android-37.0' 'build-tools;37.0.0'
       - run: bash gradlew --no-configuration-cache assembleDebug testDebugUnitTest lintDebug
       - name: Exercise storage and activity recreation on Android 11
-        if: github.event_name == 'push'
+        if: github.ref != 'refs/heads/main'
         timeout-minutes: 12
         run: |
           set -euo pipefail
           bash gradlew assembleDebugAndroidTest
           test -e /dev/kvm
           sudo chown "$USER" /dev/kvm
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libpulse0 libglu1-mesa libxcb-cursor0 libxkbcommon-x11-0 libnss3
           sdkmanager 'platform-tools' emulator 'system-images;android-30;google_apis;x86_64'
           export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
-          echo no | avdmanager create avd -n pakyar -k 'system-images;android-30;google_apis;x86_64'
-          emulator -avd pakyar -no-window -no-snapshot -no-audio -gpu swiftshader_indirect -no-boot-anim > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          export ANDROID_AVD_HOME="$HOME/.android/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          adb start-server
+          echo no | avdmanager create avd -d pixel_2 -n pakyar -k 'system-images;android-30;google_apis;x86_64'
+          "$ANDROID_HOME/emulator/emulator" -list-avds
+          "$ANDROID_HOME/emulator/emulator" -avd pakyar -no-window -no-snapshot -no-audio -gpu swiftshader -no-boot-anim -no-metrics -memory 2048 -cores 2 -camera-back none &
           pid=$!
           trap 'kill "$pid" || true' EXIT
-          timeout 300 bash -c 'until adb shell getprop sys.boot_completed 2>/dev/null | grep -q 1; do sleep 3; done'
+          for attempt in {1..100}; do
+            kill -0 "$pid" || exit 1
+            if timeout 5 adb shell getprop sys.boot_completed 2>/dev/null | grep -q 1; then break; fi
+            sleep 3
+          done
+          adb shell getprop sys.boot_completed | grep -q 1
           adb shell input keyevent 82
           bash gradlew connectedDebugAndroidTest
       - name: Sign on main
-        if: inputs.production && github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/main' && (inputs.production || github.event_name == 'push')
         env:
           PAKYAR_KEYSTORE_BASE64: ${{ secrets.PAKYAR_KEYSTORE_BASE64 }}
           PAKYAR_STORE_PASSWORD: ${{ secrets.PAKYAR_STORE_PASSWORD }}
@@ -67,7 +79,10 @@ jobs:
           trap 'rm -f "$PAKYAR_KEYSTORE_PATH"' EXIT
           printf '%s' "$PAKYAR_KEYSTORE_BASE64" | base64 --decode > "$PAKYAR_KEYSTORE_PATH"
           unset PAKYAR_KEYSTORE_BASE64
-          bash gradlew --no-daemon --no-configuration-cache --no-build-cache assembleRelease
+          if ! bash gradlew --no-daemon --no-configuration-cache --no-build-cache assembleRelease >/dev/null 2>&1; then
+            echo "::error::Release build failed. Check signing secrets and release configuration."
+            exit 1
+          fi
           rm -f "$PAKYAR_KEYSTORE_PATH"
           unset PAKYAR_STORE_PASSWORD PAKYAR_KEY_ALIAS PAKYAR_KEY_PASSWORD
           export PATH="$ANDROID_HOME/build-tools/37.0.0:$PATH"
@@ -86,8 +101,30 @@ jobs:
           aapt dump permissions PakYar.apk | LC_ALL=C sort | diff -u ../gradle/production-permissions.txt -
           sha256sum PakYar.apk > PakYar.apk.sha256
       - uses: actions/upload-artifact@v4
-        if: inputs.production && github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/main' && (inputs.production || github.event_name == 'push')
         with:
           name: PakYar-signed
           path: dist/
           if-no-files-found: error
+
+  release:
+    needs: verify
+    if: github.ref == 'refs/heads/main' && (inputs.production || github.event_name == 'push')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: PakYar-signed
+      - name: Tag verified commit and publish the signed APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sha256sum --check PakYar.apk.sha256
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          gh release create v1.0.1 PakYar.apk PakYar.apk.sha256 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title 'پاک‌یار ۱.۰.۱' --notes '- بهبود عملکرد حذف دسته‌جمعی فایل‌ها
+          - رفع مشکل نمایش مکرر پیام تأیید حذف فایل‌ها
+          - بهبود تجربه کاربری هنگام پاک‌سازی تعداد زیادی فایل'
