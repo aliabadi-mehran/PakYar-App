@@ -1,6 +1,7 @@
 package ir.mehran.pakyar
 
 import android.content.ContentValues
+import android.graphics.Bitmap
 import android.provider.MediaStore
 import android.os.Build
 import androidx.test.core.app.ActivityScenario
@@ -23,14 +24,24 @@ class DeletionDeviceTest {
         val repo = StorageRepository(context)
         val uri = requireNotNull(resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
             ContentValues().apply {
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
                 put(MediaStore.MediaColumns.DISPLAY_NAME, "pakyar-test-${System.nanoTime()}.jpg")
                 put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
             }))
         try {
-            requireNotNull(resolver.openOutputStream(uri)).use { it.write(byteArrayOf(1,2,3)) }
+            val image = Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888)
+            requireNotNull(resolver.openOutputStream(uri)).use {
+                assertTrue(image.compress(Bitmap.CompressFormat.JPEG, 90, it))
+            }
+            // Publish before reading metadata, so the scanner has finalized the size.
+            assertEquals(1, resolver.update(uri, ContentValues().apply {
+                put(MediaStore.MediaColumns.IS_PENDING, 0)
+            }, null, null))
             val file = requireNotNull(resolver.query(uri, arrayOf(MediaStore.MediaColumns.DISPLAY_NAME,
                 MediaStore.MediaColumns.SIZE, MediaStore.MediaColumns.DATE_MODIFIED), null, null, null)).use {
                 assertTrue(it.moveToFirst())
+                assertTrue("Missing image size", !it.isNull(1) && it.getLong(1) > 0)
+                assertFalse("Missing modification time", it.isNull(2))
                 CleanFile(uri.toString(), uri.toString(), it.getString(0), "image/jpeg", it.getLong(1),
                     it.getLong(2)*1000L, "", FileSource.OTHER, FileKind.IMAGE)
             }
