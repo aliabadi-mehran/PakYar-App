@@ -62,7 +62,7 @@ class MainActivity : ComponentActivity() {
     private val deletion = registerForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) {
         val callback = afterDelete
         afterDelete = null
-        callback?.invoke(it.resultCode == Activity.RESULT_OK)
+        if (callback == null) revision++ else callback(it.resultCode == Activity.RESULT_OK)
     }
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
@@ -98,6 +98,10 @@ class MainActivity : ComponentActivity() {
         catch (_: Exception) { message = R.string.settings_failed }
     }
     private suspend fun approval(sender: android.content.IntentSender): Boolean = suspendCancellableCoroutine { continuation ->
+        if (isFinishing || isDestroyed || !lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) {
+            continuation.resume(false)
+            return@suspendCancellableCoroutine
+        }
         afterDelete = { if (continuation.isActive) continuation.resume(it) }
         continuation.invokeOnCancellation { afterDelete = null }
         try { deletion.launch(IntentSenderRequest.Builder(sender).build()) }
@@ -107,48 +111,60 @@ class MainActivity : ComponentActivity() {
         if (deleting) return
         deleting = true
         lifecycleScope.launch {
-            val removed = mutableSetOf<String>()
-            var freed = 0L
             try {
-                withContext(Dispatchers.IO) {
-                    for (batch in plan.resolveBatches(files, batchSize = 64)) {
-                        for (file in batch) {
-                            ensureActive()
-                            try {
-                                val size = repo.currentSize(file)
-                                // Changed since confirmation: leave it untouched.
-                                if (size != null && size != file.bytes) continue
-                                if (repo.exists(file) != true) continue
-                                var accepted = false
-                                if (file.saf) {
-                                    accepted = repo.deleteSaf(listOf(file)).deleted == 1
-                                } else {
-                                    try { accepted = contentResolver.delete(Uri.parse(file.uri), null, null) > 0 }
-                                    catch (e: SecurityException) {
-                                        if (Build.VERSION.SDK_INT >= 30) {
-                                            // Never send thousands of URIs through Binder.
-                                            val sender = MediaStore.createDeleteRequest(contentResolver, listOf(Uri.parse(file.uri))).intentSender
-                                            accepted = withContext(Dispatchers.Main) { approval(sender) } && repo.exists(file) == false
-                                        } else if (Build.VERSION.SDK_INT == 29 && e is RecoverableSecurityException) {
-                                            if (withContext(Dispatchers.Main) { approval(e.userAction.actionIntent.intentSender) })
-                                                accepted = contentResolver.delete(Uri.parse(file.uri), null, null) > 0
-                                        }
-                                    }
-                                }
-                                // Successful provider deletion is authoritative; SAF providers may
-                                // throw FileNotFoundException instead of returning an empty cursor.
-                                if (accepted) { removed += file.key; freed += size ?: 0L }
+                val summary = withContext(Dispatchers.IO) {
+                    val removed = runDeletion(
+                        plan.resolveBatches(files, batchSize = 64).flatten(),
+                        active = { ensureActive() },
+                        unchanged = repo::unchanged,
+                        direct = ::attemptDelete,
+                        request = { batch ->
+                            if (Build.VERSION.SDK_INT < 30) false
+                            else try {
+                                val sender = MediaStore.createDeleteRequest(contentResolver,
+                                    batch.map { Uri.parse(it.uri) }).intentSender
+                                withContext(Dispatchers.Main) { approval(sender) }
                             } catch (e: CancellationException) { throw e }
-                            catch (_: Exception) { /* Keep this failed item; continue the batch. */ }
-                        }
-                    }
+                            catch (_: Exception) { false }
+                        },
+                        absent = { repo.exists(it) == false }
+                    )
+                    val freed = files.associateBy { it.key }.values.filter { it.key in removed }.sumOf { it.bytes }
+                    DeletionSummary(DeleteResult(removed.size, plan.totals.count - removed.size, freed), removed)
                 }
+                ensureActive()
+                done(summary)
             } finally {
                 deleting = false
                 ThumbnailCache.clear()
-                done(DeletionSummary(DeleteResult(removed.size, plan.totals.count - removed.size, freed), removed))
             }
         }
+    }
+
+    private suspend fun attemptDelete(file: CleanFile): Attempt {
+        val uri = Uri.parse(file.uri)
+        fun media() = if (contentResolver.delete(uri, null, null) == 1) Attempt.ACCEPTED else Attempt.SKIP
+        return try {
+            if (file.saf) {
+                if (repo.deleteSaf(listOf(file)).deleted == 1) Attempt.ACCEPTED else Attempt.SKIP
+            } else try {
+                media()
+            } catch (e: SecurityException) {
+                when {
+                    Build.VERSION.SDK_INT >= 30 -> Attempt.PROTECTED
+                    Build.VERSION.SDK_INT == 29 && e is RecoverableSecurityException -> {
+                        if (!withContext(Dispatchers.Main) { approval(e.userAction.actionIntent.intentSender) })
+                            Attempt.STOP
+                        else if (repo.unchanged(file)) {
+                            currentCoroutineContext().ensureActive()
+                            media()
+                        } else Attempt.SKIP
+                    }
+                    else -> Attempt.SKIP
+                }
+            }
+        } catch (e: CancellationException) { throw e }
+        catch (_: Exception) { Attempt.SKIP }
     }
 }
 
